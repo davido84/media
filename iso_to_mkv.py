@@ -200,16 +200,34 @@ John Wick) to confirm the obfuscation heuristic behaves the way you want.
 7. Safety/workflow additions on top of the above:
      - Source files are never modified, and are only deleted when
        --delete-source is given. Everything this script writes goes under
-       --output. With --delete-source, a source is removed only after it was
+       --output (or, with --in-place, into a new folder beside each ISO). With --delete-source, a source is removed only after it was
        handled successfully IN THIS RUN: an ISO once every selected title is
        extracted, verified on disk, and its manifest written; an .mkv/.mp4
        once its copy is complete and size-verified. A failed, partial or
        stalled conversion never deletes anything, nor does one whose output
        the track/duration cross-check flagged as possibly truncated (the ISO
        may be the only good copy). Discs skipped as already converted are
-       left alone, and folders are never removed even if left empty. A
-       deletion that fails is a warning, not an abort - the output is
-       already safe.
+       left alone. A folder that a deletion leaves completely empty is
+       removed too, and so is each parent folder that is emptied in turn,
+       up to but never including the --input folder itself; a folder
+       still holding anything at all (another ISO, cover art, a hidden
+       file) is kept. A deletion that fails is a warning, not an abort -
+       the output is already safe.
+     - In-place conversion (--in-place): instead of a separate -o tree,
+       each ISO's output goes in a folder beside it, named after the ISO,
+       exactly as it would under -o: <input>/Show/1-1.iso ->
+       <input>/Show/1-1/title_00.mkv. Combine with --delete-source to
+       replace each ISO with its conversion. The log defaults to
+       convert.log at the top of the input folder. Already-ripped
+       .mkv/.mp4 files are left exactly where they are (there's nowhere to
+       copy them to) and are never deleted. If the folder an ISO would
+       convert into already exists and holds .mkv files this script didn't
+       create, that ISO is skipped with a warning rather than risk the
+       user's files: in normal mode a re-extraction clears old .mkv files
+       from its output folder first, which in someone's library could be
+       their own rips. The script's own folders are recognised by their
+       resume manifest, or by an in-progress marker
+       (IN_PROGRESS_MARKER_FILENAME) for a conversion that was interrupted.
      - Pass-through copies of already-ripped files: a library folder often
        holds a mix of ISOs still to be ripped and video files ripped on
        some earlier occasion. Those files (.mkv and .mp4 - see
@@ -632,6 +650,11 @@ ERROR_RETRY_DELAY_SEC: float = 15.0
 # for why a count alone can't tell "same titles, already done" apart from "a
 # different run left a coincidentally-equal number of files here".
 MANIFEST_FILENAME: str = ".iso_to_mkv_manifest.json"
+# --in-place only: dropped into an ISO's output folder when extraction starts
+# and removed once its manifest is written, so a later run can tell this
+# script's own interrupted output (safe to clear and redo) from a folder of
+# the user's own files that merely shares the ISO's name (never touched).
+IN_PROGRESS_MARKER_FILENAME: str = ".iso_to_mkv_in_progress"
 
 # Fixed tuning values (formerly command-line options, kept at their old
 # defaults). Several of these also feed selection_fingerprint(), so changing
@@ -2192,6 +2215,8 @@ class Stats:
     isos_stalled: int = 0  # abandoned mid-extraction by the stall timeout (non-fatal; batch continued)
     sources_deleted: int = 0      # --delete-source: source files removed after success
     bytes_freed: int = 0          # ...and their total size
+    folders_removed: int = 0      # --delete-source: source folders removed because a deletion left them empty
+    inplace_conflicts: int = 0    # --in-place: ISOs skipped because their target folder holds the user's own .mkv files
     files_copied: int = 0      # already-ripped files in the input tree copied through to the output unchanged
     copies_skipped: int = 0    # ...and ones already present in the output, so nothing was copied
     bytes_copied: int = 0      # total bytes of those pass-through copies
@@ -2228,7 +2253,7 @@ class ProcessResult:
 
 
 def delete_source_file(
-    src_path: Path, args: argparse.Namespace, logger: "DualLogger", stats: "Stats"
+    src_path: Path, input_root: Path, args: argparse.Namespace, logger: "DualLogger", stats: "Stats"
 ) -> bool:
     """Remove a source file after it has been successfully converted or
     copied (--delete-source). Callers only reach this once the output is in
@@ -2239,9 +2264,9 @@ def delete_source_file(
     deletion is a WARNING, not a fail-fast error: the output is already good,
     so a source that couldn't be removed (locked by another program, read-only,
     a permissions problem) costs disk space, not data, and is no reason to
-    abandon the rest of a long batch. Only the file itself is removed - its
-    folder is left alone, even if it ends up empty. Returns True if the file
-    was (or in a dry run, would be) deleted."""
+    abandon the rest of a long batch. Once the file is gone, any folders it
+    leaves empty are removed too (see remove_emptied_folders). Returns True
+    if the file was (or in a dry run, would be) deleted."""
     if args.dry_run:
         logger.info("[DRY RUN] Would delete source file (--delete-source)", src_path)
         return True
@@ -2259,7 +2284,48 @@ def delete_source_file(
     logger.info(f"Deleted source file ({human_bytes(size)} freed)", src_path)
     stats.sources_deleted += 1
     stats.bytes_freed += size
+    remove_emptied_folders(src_path.parent, input_root, src_path, logger, stats)
     return True
+
+
+def remove_emptied_folders(
+    folder: Path, input_root: Path, src_path: Path, logger: "DualLogger", stats: "Stats"
+) -> None:
+    """After --delete-source removes a file, delete its folder if that left
+    it completely empty, then the parent if THAT is now empty, and so on -
+    stopping at the first folder that still holds anything, and never
+    touching the --input folder itself or anything outside it.
+
+    "Empty" is strict: a folder containing anything at all - another ISO
+    still to convert, cover art, a hidden or system file such as
+    desktop.ini or Thumbs.db - is kept. os.rmdir is used for the removal
+    itself because it refuses to delete a non-empty folder, so even a file
+    that appears between the check and the removal can't be lost. A
+    folder that can't be removed (open in Explorer or a terminal, a
+    permissions problem) is a warning; the rest of the batch carries on."""
+    try:
+        folder.relative_to(input_root)
+    except ValueError:
+        return  # not under the input root: never touch it
+    while folder != input_root and folder != folder.parent:
+        try:
+            if any(folder.iterdir()):
+                return
+            os.rmdir(folder)
+        except FileNotFoundError:
+            pass  # already gone; keep walking up
+        except OSError as e:
+            logger.warning(
+                f"Could not remove the now-empty source folder {folder}: {e}. "
+                f"It has been left in place.",
+                src_path,
+            )
+            stats.warnings += 1
+            return
+        else:
+            logger.info(f"Removed empty source folder {folder}", src_path)
+            stats.folders_removed += 1
+        folder = folder.parent
 
 
 def copy_passthrough_file(
@@ -2319,7 +2385,7 @@ def copy_passthrough_file(
     if args.dry_run:
         logger.info(f"[DRY RUN] Would copy as-is -> {dest} ({human_bytes(src_size)})", src_path)
         if args.delete_source:
-            delete_source_file(src_path, args, logger, stats)  # dry run: logs only
+            delete_source_file(src_path, input_root, args, logger, stats)  # dry run: logs only
         return ProcessResult(
             copied=True, estimated_output_bytes=src_size, would_delete_source=args.delete_source
         )
@@ -2354,7 +2420,7 @@ def copy_passthrough_file(
     # The copy is complete and its size verified against the source (above),
     # so the source can go if --delete-source asked for it.
     if args.delete_source:
-        delete_source_file(src_path, args, logger, stats)
+        delete_source_file(src_path, input_root, args, logger, stats)
     return ProcessResult(copied=True, estimated_output_bytes=src_size)
 
 
@@ -2461,6 +2527,35 @@ def process_iso(
         )
 
     natural_out_dir = output_root / relative_dir / out_name
+
+    # --- In-place: never convert into a folder of the user's own files ---
+    # Re-extraction clears *.mkv from its output folder first (see
+    # clear_previous_outputs). Under -o that folder is always this script's
+    # own; in place it's inside the user's library and may be an unrelated
+    # folder that happens to share the ISO's name ("Movie (2001)/" next to
+    # "Movie (2001).iso") holding their own rips. So unless the folder carries
+    # this script's manifest or in-progress marker, any .mkv already in it
+    # means hands off. Checked before the disc scan, and in dry runs too.
+    if args.in_place and natural_out_dir.is_dir():
+        ours = (natural_out_dir / MANIFEST_FILENAME).is_file() or (
+            natural_out_dir / IN_PROGRESS_MARKER_FILENAME
+        ).is_file()
+        if not ours and any(
+            p.is_file() and p.suffix.lower() == ".mkv" for p in natural_out_dir.iterdir()
+        ):
+            logger.warning(
+                f"Skipping: --in-place would convert into {natural_out_dir}, which already holds "
+                f".mkv files this script didn't create. Nothing was changed. Rename or move that "
+                f"folder (or the ISO) and re-run.",
+                iso_path,
+            )
+            stats.warnings += 1
+            stats.inplace_conflicts += 1
+            return ProcessResult(
+                needs_attention=True,
+                attention_reason=f"--in-place target folder already holds other .mkv files ({out_name}/)",
+            )
+
     previous_manifest = None if args.force else read_manifest(natural_out_dir)
 
     # --- Fast resume (skip without scanning the disc) ---
@@ -2863,6 +2958,16 @@ def process_iso(
         # what makes identical input produce identical output names (see
         # clear_previous_outputs() for the full rationale).
         clear_previous_outputs(out_dir, logger, stats)
+        if args.in_place:
+            # Marks this folder as ours until the manifest replaces it, so an
+            # interrupted or failed conversion is recognised and redone next
+            # run rather than mistaken for the user's own files.
+            try:
+                (out_dir / IN_PROGRESS_MARKER_FILENAME).write_text(
+                    f"{iso_path.name}\n", encoding="utf-8"
+                )
+            except OSError as e:
+                logger.error(f"Could not create {out_dir / IN_PROGRESS_MARKER_FILENAME}: {e}", iso_path)
 
     all_ok = True
     stop_reason: str | None = None  # set when all_ok is False for a reason other than a title outright failing
@@ -3230,6 +3335,14 @@ def process_iso(
         # apart from "coincidentally the same file count" - see
         # manifest_mismatch_reason().
         write_manifest(out_dir, iso_path, candidates, output_filenames, args, logger, stats)
+        # The manifest now identifies the folder as ours. If it couldn't be
+        # written (a warning, not fatal), the marker stays so it still is.
+        marker = out_dir / IN_PROGRESS_MARKER_FILENAME
+        if (out_dir / MANIFEST_FILENAME).is_file() and marker.exists():
+            try:
+                marker.unlink()
+            except OSError:
+                pass  # harmless: the manifest takes precedence
 
         # Stamp each output .mkv with the source ISO's file date, over the
         # final, named output files - not the manifest. Done before any
@@ -3253,7 +3366,7 @@ def process_iso(
             )
             stats.warnings += 1
         else:
-            would_delete = delete_source_file(iso_path, args, logger, stats)
+            would_delete = delete_source_file(iso_path, input_root, args, logger, stats)
 
     return ProcessResult(
         converted=True,
@@ -3301,17 +3414,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("-i", "--input", default=None,
                    help="Input folder to search recursively for .iso files (default: '.', but "
                         "at least one of -i/-o must be given, and it must be a separate tree "
-                        "from -o)")
+                        "from -o unless --in-place is used)")
     p.add_argument("-o", "--output", default=None,
                    help="Output root folder (default: '.', but at least one of -i/-o must be "
-                        "given, and it must be a separate tree from -i)")
+                        "given, and it must be a separate tree from -i). Not used with --in-place")
     p.add_argument(
         "-m", "--min-length", type=float, default=10.0, metavar="MINUTES",
         help="Minimum title length (in minutes) to extract",
     )
     p.add_argument(
         "-l", "--log", nargs="?", const=None, default=None, metavar="LOGFILE",
-        help="Log file path. Defaults to 'convert.log' inside the output folder (-o). Pass an "
+        help="Log file path. Defaults to 'convert.log' inside the output folder (-o), or the "
+             "input folder with --in-place. Pass an "
              "explicit path to place it elsewhere",
     )
     p.add_argument("-n", "--dry-run", action="store_true", help="Show what would happen without changing anything")
@@ -3373,14 +3487,23 @@ def parse_args() -> argparse.Namespace:
              "extract every qualifying title regardless. Ignored under --main-playlist. On by default",
     )
     p.add_argument(
+        "--in-place", action="store_true",
+        help="Convert in place: put each ISO's output in a folder beside it, named after the ISO "
+             "(Show/1-1.iso -> Show/1-1/title_00.mkv), instead of under a separate -o folder. "
+             "Can't be combined with -o. Add --delete-source to replace each ISO with its "
+             "conversion. Existing .mkv/.mp4 files are left where they are; an ISO whose target "
+             "folder already holds .mkv files this script didn't make is skipped with a warning",
+    )
+    p.add_argument(
         "--delete-source", action="store_true",
         help="Delete each source file once it has been handled successfully: an ISO after every "
              "selected title has been extracted and verified (and its resume manifest written), "
              "an .mkv/.mp4 after it has been copied and its size verified. Never deletes a source "
              "whose conversion failed, stalled or was only partly done, nor one whose output the "
              "track/duration cross-check flagged as possibly truncated. Only files converted or "
-             "copied in THIS run are deleted; ones skipped as already done are left alone. Off by "
-             "default; in --dry-run it only reports what it would delete",
+             "copied in THIS run are deleted; ones skipped as already done are left alone. Folders "
+             "left completely empty by a deletion are removed too, up to (never including) the "
+             "--input folder. Off by default; in --dry-run it only reports what it would delete",
     )
     p.add_argument(
         "--no-fast-resume", dest="fast_resume", action="store_false", default=True,
@@ -3408,6 +3531,15 @@ def parse_args() -> argparse.Namespace:
     # At least one of -i/-o must be supplied - otherwise both would default
     # to "." and the input and output trees would be identical, which the
     # separation rule below forbids anyway.
+    if args.in_place:
+        if args.output is not None:
+            p.error("--in-place writes each conversion beside its ISO, so it can't be combined "
+                    "with -o/--output")
+        if args.input is None or not args.input.strip():
+            p.error("--in-place needs -i/--input")
+        args.input = args.input.strip()
+        args.output = args.input  # the output tree IS the input tree
+        return args
     if args.input is None and args.output is None:
         p.error("at least one of -i/--input or -o/--output must be provided")
     # Trim stray whitespace around the folder arguments. A trailing space is
@@ -3505,6 +3637,11 @@ def main() -> int:
             if p.is_file() and p.suffix.lower() in PASSTHROUGH_SUFFIXES
         }
     )
+    if args.in_place:
+        # In place, those files are already where they belong: there's no
+        # separate tree to copy them to, and "copying" one onto itself and
+        # then honouring --delete-source would destroy it. Leave them alone.
+        passthrough_files = []
 
     # --include/--exclude match against each ISO's path RELATIVE to the
     # input folder, as a forward-slash string (so patterns are the same on
@@ -3537,6 +3674,8 @@ def main() -> int:
             f"ISO(s) matched and will be skipped"
         )
 
+    if args.in_place:
+        logger.info("Converting in place (--in-place): each ISO's output goes in a folder beside it")
     if not iso_files and not passthrough_files:
         logger.info(f"No .iso files or copyable video files found under {input_root}")
         logger.close()
@@ -3740,6 +3879,9 @@ def main() -> int:
                 f"  Would delete {dry_delete_count} source file(s), freeing "
                 f"~{human_bytes(dry_delete_bytes)}, once each converts/copies successfully"
             )
+            summary_lines.append(
+                "  Folders those deletions leave empty would be removed too (never the input folder)"
+            )
         summary_lines.append("")
         summary_lines.append("Nothing was changed (dry run).")
         summary_lines.append("======================================================")
@@ -3757,11 +3899,14 @@ def main() -> int:
             f"({human_bytes(stats.bytes_copied)}), {stats.copies_skipped} already present",
             f"Total ISO bytes converted    : {human_bytes(stats.bytes_converted)}",
         ]
+        if args.in_place:
+            summary_lines.append(f"In-place folder conflicts    : {stats.inplace_conflicts} (skipped, see warnings)")
         if args.delete_source:
             summary_lines.append(
                 f"Source files deleted         : {stats.sources_deleted} "
                 f"({human_bytes(stats.bytes_freed)} freed)"
             )
+            summary_lines.append(f"Empty source folders removed : {stats.folders_removed}")
         summary_lines.append("==================================================")
     for line in summary_lines:
         print(line)
