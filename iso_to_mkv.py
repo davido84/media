@@ -98,11 +98,11 @@ IMPORTANT ASSUMPTIONS / CAVEATS (please read before relying on this in prod)
         extraction, so an obfuscated disc is caught up front rather than
         after grinding out a runaway pile of fake titles.
 
-        Shared handling for (b)-ambiguous and (c): in a normal run this is a
-        fail-fast error - the reason is logged (with guidance to research
+        Shared handling for (b)-ambiguous and (c): in a normal run this is an
+        error for that disc - the reason is logged (with guidance to research
         the correct playlist and re-run with --main-playlist, or exclude the
-        disc) and the run exits, rather than converting a disc's worth of
-        decoys. In --dry-run it is downgraded to a warning and the disc is
+        disc), the disc is skipped rather than converting a disc's worth of
+        decoys, and the batch moves on to the next file. In --dry-run it is downgraded to a warning and the disc is
         listed as needing attention, so a survey run reports every problem
         disc instead of stopping at the first.
 
@@ -311,22 +311,20 @@ John Wick) to confirm the obfuscation heuristic behaves the way you want.
      - A pre-flight check confirms makemkvcon64.exe (the 64-bit MakeMKV
        CLI, required deliberately over the memory-limited 32-bit build)
        can be found on PATH before any files are touched.
-     - Fail-fast: the run is NOT generally resilient to per-disc failures.
-       The moment an error is logged - a failed title-info scan, a failed
-       title extraction, insufficient free space, an unexpected
-       exception, etc. - the error is written to the log and console as
-       usual and the whole run stops immediately (nonzero exit). This
-       lives in one place (DualLogger.error()) so it applies uniformly
-       everywhere an error is logged, current or future.
-       The ONE deliberate exception is the stall timeout (below), which
-       uses DualLogger.error_continue(): a hung disc is known to be
-       isolated to that ISO, so it's logged as an error, that ISO is
-       abandoned and the batch continues. The
-       run still exits nonzero.
+     - Errors don't stop the run. When something goes wrong with one input
+       file - a failed title-info scan, a failed title extraction,
+       insufficient free space, a stall, a failed copy, an unexpected
+       exception, etc. - the error is logged to the console and log file
+       and counted in the summary, that file is abandoned with its source
+       left in place (never deleted, even with --delete-source), and the
+       batch moves on to the next file. Any error makes the run exit
+       nonzero. Only problems that make the whole run pointless stop it,
+       before any file is touched: makemkvcon64.exe not found, the input
+       folder missing, or --main-playlist matching more than one disc.
      - Free space on the output volume is checked before each title
        extraction (using MakeMKV's own reported title size plus
        FREE_SPACE_MARGIN_PCT headroom), so a nearly-full output drive
-       fails fast on one title instead of partway through a multi-hour
+       fails that disc up front instead of partway through a multi-hour
        extraction.
      - Resume support: after a fully successful conversion, a small
        manifest file (.iso_to_mkv_manifest.json) is written into the
@@ -432,10 +430,11 @@ John Wick) to confirm the obfuscation heuristic behaves the way you want.
        or with ZERO audio when the disc had audio, is flagged. Tune the
        duration slack with DURATION_TOLERANCE_SEC (default 15s);
        disable the whole cross-check with --no-verify-tracks.
-     - Non-zero process exit status: the script exits 1 the moment any
-       real error is logged (see "Fail-fast" above - a title that failed
-       to extract, a disc whose title info couldn't be read, an
-       unexpected exception, etc.), 130 if interrupted with Ctrl+C, and 0
+     - Non-zero process exit status: the script exits 1 if any real error
+       was logged during the run (a title that failed to extract, a disc
+       whose title info couldn't be read, an unexpected exception, etc. -
+       see "Errors don't stop the run" above), 130 if interrupted with
+       Ctrl+C, and 0
        if the whole run completes with no errors - including runs where
        discs were legitimately skipped for benign, expected reasons
        (ambiguous obfuscation, no qualifying titles, etc.), since those
@@ -464,12 +463,11 @@ John Wick) to confirm the obfuscation heuristic behaves the way you want.
        stall from a slow disc). It's a stall detector,
        not a wall-clock limit, so a slow-but-progressing large title is
        never killed.
-       A stall is the one ERROR that does NOT abort the run: a single hung
-       or unreadable disc shouldn't cost the rest of a multi-TB batch, so
-       the rest of that ISO's titles are skipped, its source file is left
-       in place, and the batch moves on to the next ISO. It's still logged
-       at ERROR level, counted in the summary's stalled tally, and makes
-       the run exit nonzero, so it can't pass unnoticed.
+       Like any error, a stall doesn't stop the run: the rest of that ISO's
+       titles are skipped, its source file is left in place, and the batch
+       moves on to the next ISO. It's logged at ERROR level, counted in the
+       summary's stalled tally, and makes the run exit nonzero, so it can't
+       pass unnoticed.
      - Ctrl+C during a run terminates the in-flight makemkvcon child
        process cleanly, then still prints the summary-so-far and closes
        the log, rather than leaving an orphaned process or a truncated
@@ -919,16 +917,17 @@ def clear_previous_outputs(out_dir: Path, logger: "DualLogger", stats: "Stats") 
     against files this one deleted.
 
     A file we can't delete would let the collision bug recur, so a removal
-    failure is treated as a hard error (which, with fail-fast, aborts the
-    run) rather than being swallowed."""
+    failure is an error for this ISO rather than being swallowed: returns
+    False, and the caller abandons the ISO (the batch carries on). Returns
+    True when the folder is clean and extraction can proceed."""
     if not out_dir.is_dir():
-        return
+        return True
     stale = [
         p for p in out_dir.iterdir()
         if p.is_file() and (p.suffix.lower() == ".mkv" or p.name == MANIFEST_FILENAME)
     ]
     if not stale:
-        return
+        return True
     # file_only: housekeeping detail worth keeping in the log for
     # troubleshooting, but just noise on-screen during a long batch.
     logger.file_only(
@@ -941,10 +940,12 @@ def clear_previous_outputs(out_dir: Path, logger: "DualLogger", stats: "Stats") 
         try:
             p.unlink()
         except OSError as e:
-            # logger.error() is fail-fast: this aborts the run. Leaving a
-            # stale title_NN.mkv in place would reproduce the exact naming
-            # inconsistency this clearing exists to prevent.
+            # Extracting on top of a stale title_NN.mkv would reproduce the
+            # exact naming inconsistency this clearing exists to prevent, so
+            # the ISO is abandoned instead (the caller logs nothing further).
             logger.error(f"Could not remove previous output file {p} before re-extracting: {e}")
+            return False
+    return True
 
 
 def selection_fingerprint(args: argparse.Namespace) -> dict[str, Any]:
@@ -1273,6 +1274,11 @@ class DualLogger:
         # Append mode: successive runs accumulate in one log rather than
         # overwriting. The "Run started" banner below separates runs.
         self._fh: TextIO = open(self.log_path, "a", encoding="utf-8")
+        # Every ERROR message logged this run, in order. main() reads the
+        # slice logged while each file was processed, so the end-of-run
+        # summary can name each failed file with the first (root-cause)
+        # error it hit - errors otherwise scroll past in a long batch.
+        self.error_messages: list[str] = []
         self._raw(f"==== Run started {datetime.now().isoformat(timespec='seconds')} ====")
 
     def _timestamp(self) -> str:
@@ -1308,6 +1314,8 @@ class DualLogger:
         file_target = f" {iso_path}:" if iso_path is not None else ""
         print(f"{ts} [{level}]{console_target} {message}")
         self._raw(f"{ts} [{level}]{file_target} {message}")
+        if level == "ERROR":
+            self.error_messages.append(message)
 
     def file_only(self, level: str, message: str, iso_path: Path | None = None) -> None:
         """Same formatting as _log, but never printed to the console - for
@@ -1324,36 +1332,18 @@ class DualLogger:
         self._log("WARNING", message, iso_path)
 
     def error(self, message: str, iso_path: Path | None = None) -> None:
-        """Log the error, then fail fast: abort the whole run immediately.
+        """Log at ERROR level. This only logs - it does NOT stop anything.
 
-        Every failure path in this script (a title-info scan failure, a
-        failed extraction, an unexpected exception, etc.) already funnels
-        through this method before deciding what to do next, so putting
-        the exit here - rather than at each of those call sites - makes
-        "log an error -> stop the run" apply everywhere at once. Nothing
-        after the logger.error(...) call that triggered this will run
-        (SystemExit isn't caught by the `except Exception` blocks used
-        elsewhere in this script, so it propagates straight out).
-
-        Use error_continue() for the deliberate exceptions - failures that
-        are known to be isolated to one ISO and shouldn't stop the batch.
-        logger.warning() also still lets the batch continue.
-        """
-        self._log("ERROR", message, iso_path)
-        self._raw(f"==== Run aborted after error (fail-fast) {self._timestamp()} ====")
-        self.close()
-        sys.exit(1)
-
-    def error_continue(self, message: str, iso_path: Path | None = None) -> None:
-        """Log at ERROR level WITHOUT aborting the run - for a failure that's
-        confined to the current ISO and shouldn't stop the whole batch (the
-        stall timeout is the case this exists for: a single hung/unreadable
-        disc shouldn't cost the rest of a multi-TB run).
-
-        Identical output to error(); the only difference is that the run
-        continues. The caller is responsible for abandoning the current ISO
-        (leaving its source file in place) and for counting the error, so the
-        run still ends with a nonzero exit status.
+        The run carries on after an error: a failure with one input file is
+        logged, counted, and that file is abandoned (its source left in
+        place, never deleted), then the batch moves on to the next file. So
+        every caller is responsible for two things right after calling this:
+        counting the failure (stats.conversions_error, which is what makes
+        the run end with a nonzero exit status) and returning/breaking out
+        of the work for the current file. The few problems that make the
+        whole run pointless (makemkvcon missing, input folder missing,
+        --main-playlist matching several discs) are handled in main() by
+        logging here and then returning 1 before any file is processed.
         """
         self._log("ERROR", message, iso_path)
 
@@ -1573,8 +1563,8 @@ def _kill_active_child_at_exit() -> None:
     The explicit KeyboardInterrupt handlers cover an interrupt that arrives
     while we're reading makemkvcon's output, which is where it almost always
     lands. This covers everywhere else - an interrupt during the resume check
-    or between titles, an unhandled exception, sys.exit() from the fail-fast
-    logger - so there is no path out of this script that leaves an orphaned
+    or between titles, an unhandled exception, an early return from main() -
+    so there is no path out of this script that leaves an orphaned
     rip holding the disc open."""
     proc = _ACTIVE_CHILD[0]
     if proc is not None and proc.poll() is None:
@@ -2229,14 +2219,11 @@ class ProcessResult:
     pre-flight plan (space forecast, needs-attention list, and summary)
     without extracting anything.
 
-    info_scan_failed and unexpected_error are set but no longer acted on
-    in main(): any error that would set one of these fields is logged via
-    DualLogger.error() first, which already aborts the run before
-    process_iso() gets a chance to return. They're kept on the dataclass
-    (harmlessly unreachable) rather than ripped out, in case a future
-    change makes some category of failure non-fatal again. stalled IS
-    reachable: a stall timeout is deliberately non-fatal, so process_iso
-    returns normally and main() counts the ISO as failed-but-skipped."""
+    A failed file comes back with converted/copied False; its error has
+    already been logged and counted (stats.conversions_error), and main()
+    simply moves on to the next file. info_scan_failed, unexpected_error and
+    stalled record why, for diagnosis - main() doesn't need them to decide
+    anything."""
     converted: bool = False           # fully converted this run (counts toward --limit)
     skipped_already_done: bool = False  # resume: output already existed, nothing was done
     info_scan_failed: bool = False    # couldn't even read title info
@@ -2261,7 +2248,7 @@ def delete_source_file(
     safely and visibly.
 
     In a dry run nothing is touched; the intent is logged instead. A failed
-    deletion is a WARNING, not a fail-fast error: the output is already good,
+    deletion is a WARNING, not an error: the output is already good,
     so a source that couldn't be removed (locked by another program, read-only,
     a permissions problem) costs disk space, not data, and is no reason to
     abandon the rest of a long batch. Once the file is gone, any folders it
@@ -2393,7 +2380,9 @@ def copy_passthrough_file(
     dest.parent.mkdir(parents=True, exist_ok=True)
     space_error = check_free_space(dest.parent, output_root, src_size, FREE_SPACE_MARGIN_PCT)
     if space_error:
-        logger.error(f"Cannot copy this {src_path.suffix} file: {space_error}", src_path)  # fail-fast
+        logger.error(f"Cannot copy this {src_path.suffix} file: {space_error}", src_path)
+        stats.conversions_error += 1
+        return ProcessResult()
 
     logger.info(f"Copying as-is ({human_bytes(src_size)}) -> {dest}", src_path)
     tmp = dest.with_name(dest.name + ".partial")
@@ -2406,14 +2395,18 @@ def copy_passthrough_file(
                 f"Copy came out the wrong size ({human_bytes(copied_size)} vs "
                 f"{human_bytes(src_size)} at the source) - discarded the partial file",
                 src_path,
-            )  # fail-fast
+            )
+            stats.conversions_error += 1
+            return ProcessResult()
         tmp.replace(dest)
     except OSError as e:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
-        logger.error(f"Failed to copy this file to {dest}: {e}", src_path)  # fail-fast
+        logger.error(f"Failed to copy this file to {dest}: {e}", src_path)
+        stats.conversions_error += 1
+        return ProcessResult()  # never reaches --delete-source below
 
     stats.files_copied += 1
     stats.bytes_copied += src_size
@@ -2440,13 +2433,11 @@ def obfuscation_stop(
     """Handle a disc that looks obfuscated and can't be safely converted -
     dozens of decoy playlists with no resolvable main feature.
 
-    In a real run this is a fail-fast error: it logs the reason (with guidance
-    on how to proceed for this disc) and exits, so the run doesn't grind
-    through extracting a runaway pile of fake titles. In dry-run it instead
-    logs a warning and returns a needs-attention result, so the survey keeps
-    going and lists every problem disc rather than aborting at the first one.
-    The returned ProcessResult is only reached in dry-run; in a real run
-    logger.error() exits before the return."""
+    In a real run this is an error for this disc: it logs the reason (with
+    guidance on how to proceed for this disc), counts it, and the batch moves
+    on without extracting a runaway pile of fake titles. In dry-run it's a
+    warning instead, so the survey lists every problem disc. Either way the
+    disc comes back as needs-attention."""
     guidance = (
         " - not converting this ISO. If you can research the correct main-feature playlist for "
         "this disc, re-run it with --main-playlist <name>; otherwise exclude it from the batch."
@@ -2455,7 +2446,8 @@ def obfuscation_stop(
         logger.warning(f"{reason}{guidance} (dry-run: skipping, not aborting)", iso_path)
         stats.warnings += 1
     else:
-        logger.error(f"{reason}{guidance}", iso_path)  # fail-fast: exits the run here
+        logger.error(f"{reason}{guidance}", iso_path)
+        stats.conversions_error += 1
     return ProcessResult(
         needs_attention=True,
         attention_reason=reason,
@@ -2782,8 +2774,8 @@ def process_iso(
                 stats.warnings += 1
                 if len(candidates) != 1:
                     # Ambiguous obfuscation: many same-length candidates and no
-                    # way to tell which is the real feature. Fail-fast in a real
-                    # run (or note it and continue in dry-run).
+                    # way to tell which is the real feature. An error for this
+                    # disc in a real run, a warning in dry-run; the batch moves on.
                     return obfuscation_stop(
                         logger, stats, args, iso_path,
                         reason=(
@@ -2957,7 +2949,9 @@ def process_iso(
         # this folder, remove it first so extraction starts clean - this is
         # what makes identical input produce identical output names (see
         # clear_previous_outputs() for the full rationale).
-        clear_previous_outputs(out_dir, logger, stats)
+        if not clear_previous_outputs(out_dir, logger, stats):
+            stats.conversions_error += 1
+            return ProcessResult()
         if args.in_place:
             # Marks this folder as ours until the manifest replaces it, so an
             # interrupted or failed conversion is recognised and redone next
@@ -2967,7 +2961,14 @@ def process_iso(
                     f"{iso_path.name}\n", encoding="utf-8"
                 )
             except OSError as e:
-                logger.error(f"Could not create {out_dir / IN_PROGRESS_MARKER_FILENAME}: {e}", iso_path)
+                # Without the marker, an interrupted run would leave output a
+                # later run can't recognise as ours - so don't start one.
+                logger.error(
+                    f"Could not create {out_dir / IN_PROGRESS_MARKER_FILENAME}: {e} - not converting this ISO",
+                    iso_path,
+                )
+                stats.conversions_error += 1
+                return ProcessResult()
 
     all_ok = True
     stop_reason: str | None = None  # set when all_ok is False for a reason other than a title outright failing
@@ -3063,8 +3064,8 @@ def process_iso(
 
             if stalled:
                 # makemkvcon moved no bytes (and its progress didn't advance) for the
-                # stall-timeout window, so it was terminated as hung. Unlike most
-                # errors here this does NOT abort the run: a single hung or
+                # stall-timeout window, so it was terminated as hung. Like every
+                # error, this doesn't stop the run: a single hung or
                 # unreadable disc shouldn't cost the rest of a multi-TB batch. We
                 # log it at ERROR level (so it stands out and the run still exits
                 # nonzero), abandon THIS ISO - stop extracting its remaining titles
@@ -3076,7 +3077,7 @@ def process_iso(
                 elapsed = time.monotonic() - extract_start
                 written = max(0, sum(snapshot_output_dir(out_dir).values()) - before_bytes)
                 logger.append_raw_to_file(mkv_output)
-                logger.error_continue(
+                logger.error(
                     f"Title {tid} extraction hung - makemkvcon {stalled}, so it was terminated "
                     f"(it wrote {human_bytes(written)} in {format_duration(elapsed)} before "
                     f"hanging). The disc is likely damaged, or makemkvcon is stuck; investigate "
@@ -3312,19 +3313,18 @@ def process_iso(
                 iso_path,
             )
             stats.warnings += 1
+            stats.conversions_error += 1  # this ISO is not converted: an error for the exit status
             all_ok = False
             break
 
     if not all_ok:
-        # A stall was already reported non-fatally above and deliberately does
-        # not abort the batch, so this summary line must not either - use the
-        # matching non-fatal logger. Every other failure keeps the fail-fast
-        # logger.error().
-        report = logger.error_continue if stalled_out else logger.error
+        # The failure itself was already logged and counted where it
+        # happened; this is the per-ISO verdict. The source is left in place
+        # (never deleted) and the batch moves on to the next file.
         if stop_reason:
-            report(f"Stopped converting this ISO: {stop_reason}", iso_path)
+            logger.error(f"Stopped converting this ISO: {stop_reason}", iso_path)
         else:
-            report("One or more titles failed to convert", iso_path)
+            logger.error("One or more titles failed to convert", iso_path)
         return ProcessResult(stalled=stalled_out)
 
     logger.info("All selected titles converted successfully", iso_path)
@@ -3595,7 +3595,7 @@ def main() -> int:
         logger.info("Running in DRY RUN mode - no files will be changed")
 
     # --- Pre-flight check (safety enhancement 2) ---
-    # Fail fast on a bad/missing makemkvcon rather than letting every ISO
+    # Stop the run up front on a bad/missing makemkvcon rather than letting every ISO
     # in the batch fail individually with the same root cause.
     preflight_error = preflight_check_makemkvcon()
     if preflight_error:
@@ -3716,6 +3716,10 @@ def main() -> int:
     bytes_time_processed: int = 0
     bytes_converted_running: int = 0
     interrupted: bool = False
+    # (file, first error message) for each file that failed this run - listed
+    # in the summary. A file counts as failed when processing it raised the
+    # run's error tally, the same tally that makes the run exit 1.
+    failed_files: list[tuple[Path, str]] = []
 
     # --- Dry-run plan accumulators (consumed only when args.dry_run) ---
     dry_convert_count: int = 0
@@ -3756,14 +3760,14 @@ def main() -> int:
 
             iso_size = iso_path.stat().st_size
             print(f"[{idx}/{total_count}] {iso_path.name} ({human_bytes(iso_size)}) - {eta_str}")
+            errors_before = stats.conversions_error
+            messages_before = len(logger.error_messages)
 
-            # A crash while processing one ISO (a malformed robot-mode
+            # A crash while processing one file (a malformed robot-mode
             # line, an unexpected filesystem error, etc.) is caught here so
-            # it's logged against this specific ISO rather than surfacing
-            # as a raw traceback - but logger.error() below still aborts
-            # the whole run immediately (fail-fast). Only KeyboardInterrupt
-            # is allowed to propagate past this without going through the
-            # logger first.
+            # it's logged and counted against that file rather than ending
+            # the run with a raw traceback; the batch then moves on to the
+            # next file. Only KeyboardInterrupt (Ctrl+C) propagates past this.
             try:
                 if iso_path.suffix.lower() in PASSTHROUGH_SUFFIXES:
                     # Already-ripped file: copied through unchanged, no
@@ -3786,11 +3790,16 @@ def main() -> int:
                 stats.conversions_error += 1
                 result = ProcessResult(unexpected_error=True)
 
-            # Note: there's no circuit breaker here anymore. Since
-            # DualLogger.error() now aborts the run immediately, any
-            # failure inside process_iso() (or the "unexpected error"
-            # except block above) already stops everything before
-            # execution gets back to this point.
+            if stats.conversions_error > errors_before:
+                new_errors = logger.error_messages[messages_before:]
+                failed_files.append(
+                    (iso_path, new_errors[0] if new_errors else "see the log for details")
+                )
+
+            # A failed file comes back as a result with nothing converted or
+            # copied; its error was already logged and counted, so the loop
+            # simply moves on. No circuit breaker: a run never stops early
+            # because of failures (only --limit or Ctrl+C end it early).
 
             bytes_time_processed += iso_size
             if result.converted:
@@ -3907,6 +3916,28 @@ def main() -> int:
                 f"({human_bytes(stats.bytes_freed)} freed)"
             )
             summary_lines.append(f"Empty source folders removed : {stats.folders_removed}")
+        if failed_files:
+            # Each failed file with the FIRST error it hit - usually the root
+            # cause; later ones tend to be the per-disc verdict ("One or more
+            # titles failed to convert"). Paths are relative to the input
+            # folder, like the console; long messages are trimmed, and the
+            # log has every error in full against the file's full path.
+            def _rel_input(p: Path) -> str:
+                try:
+                    return p.relative_to(input_root).as_posix()
+                except ValueError:
+                    return str(p)
+
+            limit = 200
+            summary_lines.append("")
+            summary_lines.append(
+                f"-- Files with errors ({len(failed_files)}) - their source files were left in place --"
+            )
+            for p, msg in failed_files:
+                msg = " ".join(msg.split())
+                if len(msg) > limit:
+                    msg = msg[: limit - 3].rstrip() + "..."
+                summary_lines.append(f"  {_rel_input(p)}: {msg}")
         summary_lines.append("==================================================")
     for line in summary_lines:
         print(line)
