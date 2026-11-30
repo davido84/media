@@ -312,9 +312,8 @@ John Wick) to confirm the obfuscation heuristic behaves the way you want.
        CLI, required deliberately over the memory-limited 32-bit build)
        can be found on PATH before any files are touched.
      - Errors don't stop the run. When something goes wrong with one input
-       file - a failed title-info scan, a failed title extraction,
-       insufficient free space, a stall, a failed copy, an unexpected
-       exception, etc. - the error is logged to the console and log file
+       file - a failed title-info scan, a failed title extraction, a
+       stall, a failed copy, an unexpected exception, etc. - the error is logged to the console and log file
        and counted in the summary, that file is abandoned with its source
        left in place (never deleted, even with --delete-source), and the
        batch moves on to the next file. Any error makes the run exit
@@ -322,10 +321,15 @@ John Wick) to confirm the obfuscation heuristic behaves the way you want.
        before any file is touched: makemkvcon64.exe not found, the input
        folder missing, or --main-playlist matching more than one disc.
      - Free space on the output volume is checked before each title
-       extraction (using MakeMKV's own reported title size plus
-       FREE_SPACE_MARGIN_PCT headroom), so a nearly-full output drive
-       fails that disc up front instead of partway through a multi-hour
-       extraction.
+       extraction and each pass-through copy (using MakeMKV's own reported
+       title size, or the file's size, plus FREE_SPACE_MARGIN_PCT
+       headroom), so a nearly-full output drive is caught up front instead
+       of partway through a multi-hour extraction. Running out of space is
+       the one per-file error that DOES stop the run: every later file
+       would hit it too. That file is logged and listed as failed (its
+       source kept), the remaining files aren't attempted, the summary
+       says the run stopped for lack of space, and the exit status is 1.
+       Free up space and re-run; finished files are skipped.
      - Resume support: after a fully successful conversion, a small
        manifest file (.iso_to_mkv_manifest.json) is written into the
        ISO's output folder, recording the source ISO's size/mtime, the
@@ -2225,6 +2229,7 @@ class ProcessResult:
     stalled record why, for diagnosis - main() doesn't need them to decide
     anything."""
     converted: bool = False           # fully converted this run (counts toward --limit)
+    out_of_space: bool = False        # failed for lack of space on the output drive: main() stops the run
     skipped_already_done: bool = False  # resume: output already existed, nothing was done
     info_scan_failed: bool = False    # couldn't even read title info
     unexpected_error: bool = False    # an unhandled exception was caught around this ISO
@@ -2382,7 +2387,7 @@ def copy_passthrough_file(
     if space_error:
         logger.error(f"Cannot copy this {src_path.suffix} file: {space_error}", src_path)
         stats.conversions_error += 1
-        return ProcessResult()
+        return ProcessResult(out_of_space=True)  # main() ends the run
 
     logger.info(f"Copying as-is ({human_bytes(src_size)}) -> {dest}", src_path)
     tmp = dest.with_name(dest.name + ".partial")
@@ -2974,6 +2979,7 @@ def process_iso(
     stop_reason: str | None = None  # set when all_ok is False for a reason other than a title outright failing
     stalled_out: bool = False  # a stall timeout abandoned this ISO - non-fatal, the batch continues
     crosscheck_flagged: bool = False  # a title's output looked truncated/odd - never delete the source then
+    out_of_space: bool = False  # a title didn't fit on the output drive - the run stops after this ISO
     output_filenames: list[str] = []  # populated on success, written into the manifest below
     iso_size_bytes = iso_path.stat().st_size
     total_extracted_bytes = 0  # running total across titles - see size failsafe below
@@ -3024,6 +3030,8 @@ def process_iso(
             logger.error(f"Title {tid}: {space_error} - stopping this ISO", iso_path)
             stats.conversions_error += 1
             all_ok = False
+            out_of_space = True  # main() ends the run: later files would hit this too
+            stop_reason = "not enough free space on the output drive"
             break  # further titles for this ISO won't fare any better
 
         # --- Extract the title, confirm real output landed, and retry a
@@ -3325,7 +3333,7 @@ def process_iso(
             logger.error(f"Stopped converting this ISO: {stop_reason}", iso_path)
         else:
             logger.error("One or more titles failed to convert", iso_path)
-        return ProcessResult(stalled=stalled_out)
+        return ProcessResult(stalled=stalled_out, out_of_space=out_of_space)
 
     logger.info("All selected titles converted successfully", iso_path)
     stats.isos_converted += 1
@@ -3716,6 +3724,8 @@ def main() -> int:
     bytes_time_processed: int = 0
     bytes_converted_running: int = 0
     interrupted: bool = False
+    stopped_out_of_space: bool = False
+    not_attempted: int = 0  # files left untouched because the run stopped for lack of space
     # (file, first error message) for each file that failed this run - listed
     # in the summary. A file counts as failed when processing it raised the
     # run's error tally, the same tally that makes the run exit 1.
@@ -3796,10 +3806,25 @@ def main() -> int:
                     (iso_path, new_errors[0] if new_errors else "see the log for details")
                 )
 
-            # A failed file comes back as a result with nothing converted or
-            # copied; its error was already logged and counted, so the loop
-            # simply moves on. No circuit breaker: a run never stops early
-            # because of failures (only --limit or Ctrl+C end it early).
+            # Out of space on the output drive: the one failure that ends the
+            # run, since every later file would hit it too. Checked before
+            # each title/copy starts, so nothing is half-written because of
+            # it; the remaining files are simply not attempted.
+            if result.out_of_space:
+                stopped_out_of_space = True
+                not_attempted = total_count - idx
+                logger.error(
+                    f"Stopping the run: the output drive is out of space"
+                    + (f" - {not_attempted} remaining file(s) not attempted" if not_attempted else "")
+                    + ". Free up space and re-run; files already finished will be skipped."
+                )
+                break
+
+            # Any other failed file comes back as a result with nothing
+            # converted or copied; its error was already logged and counted,
+            # so the loop simply moves on. No circuit breaker: apart from
+            # running out of space (above), a run never stops early because of
+            # failures (only --limit or Ctrl+C end it early).
 
             bytes_time_processed += iso_size
             if result.converted:
@@ -3916,6 +3941,11 @@ def main() -> int:
                 f"({human_bytes(stats.bytes_freed)} freed)"
             )
             summary_lines.append(f"Empty source folders removed : {stats.folders_removed}")
+        if stopped_out_of_space:
+            summary_lines.append(
+                f"Run stopped early            : output drive out of space"
+                + (f" ({not_attempted} file(s) not attempted)" if not_attempted else "")
+            )
         if failed_files:
             # Each failed file with the FIRST error it hit - usually the root
             # cause; later ones tend to be the per-disc verdict ("One or more
