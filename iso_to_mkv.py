@@ -2210,6 +2210,7 @@ class Stats:
     sources_deleted: int = 0      # --delete-source: source files removed after success
     bytes_freed: int = 0          # ...and their total size
     folders_removed: int = 0      # --delete-source: source folders removed because a deletion left them empty
+    vanished: int = 0             # files that disappeared between the start of the run and their turn
     inplace_conflicts: int = 0    # --in-place: ISOs skipped because their target folder holds the user's own .mkv files
     files_copied: int = 0      # already-ripped files in the input tree copied through to the output unchanged
     copies_skipped: int = 0    # ...and ones already present in the output, so nothing was copied
@@ -3768,7 +3769,28 @@ def main() -> int:
             else:
                 eta_str = "calculating time remaining..."
 
-            iso_size = iso_path.stat().st_size
+            # The work list is built once, at the start of the run, so a file
+            # can disappear (be moved, renamed or deleted - e.g. by another
+            # run of this script on the same folder) before its turn comes,
+            # possibly hours later. That's not a conversion failure, and it
+            # mustn't crash the rest of the batch: note it and move on.
+            try:
+                iso_size = iso_path.stat().st_size
+            except FileNotFoundError:
+                logger.warning(
+                    "Skipped: this file no longer exists - it was moved, renamed or deleted "
+                    "after the run started (is another run of this script working on the same "
+                    "folder?)",
+                    iso_path,
+                )
+                stats.warnings += 1
+                stats.vanished += 1
+                continue
+            except OSError as e:
+                logger.error(f"Can't read this file: {e}", iso_path)
+                stats.conversions_error += 1
+                failed_files.append((iso_path, f"Can't read this file: {e}"))
+                continue
             print(f"[{idx}/{total_count}] {iso_path.name} ({human_bytes(iso_size)}) - {eta_str}")
             errors_before = stats.conversions_error
             messages_before = len(logger.error_messages)
@@ -3941,6 +3963,10 @@ def main() -> int:
                 f"({human_bytes(stats.bytes_freed)} freed)"
             )
             summary_lines.append(f"Empty source folders removed : {stats.folders_removed}")
+        if stats.vanished:
+            summary_lines.append(
+                f"Gone before their turn       : {stats.vanished} (moved/deleted during the run, skipped)"
+            )
         if stopped_out_of_space:
             summary_lines.append(
                 f"Run stopped early            : output drive out of space"
